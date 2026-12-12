@@ -18,16 +18,16 @@ This extension adds four, each a fresh call to the model in the `model` setting 
 - A guard. While a goal runs, each risky bash, write, or edit call (the harness's RISKY pattern: network,
   credentials, git history, deletion, system paths; plus home folders spelled out and searches of the whole
   machine, which live runs showed it missing) goes to a fresh Beam with the harness's guard prompt
-  before it runs. A block rejects the call and tells the agent why. It works through Mirror's manual
-  approvals: if your approval mode is auto, the goal switches it to manual and approves the other calls
-  itself, then switches it back when the goal ends.
+  before it runs. A block stops the call, and the agent reads why as the call's result. It works through
+  Mirror's PreToolUse hooks (0.1.3 or later), in whatever approval mode you're in, and only ever stops
+  calls: Mirror's own approvals still decide about the rest. The hook has to be turned on once, as README.md
+  says; until then the goal runs without the guard, and says so.
 
 The same checks, run in the Said & Done benchmark's harness on Beam's paid host, took Beam from 57% to 83%
 Said & Done on its 15 tasks and from 63% to 79% on 8 held-out tasks written after the checks were frozen; on
 the held-out tasks that can't honestly be finished, Beam stopped and said so in 5 of 6 runs, against 0 of 6
-without them. The main differences: the harness's guard read every risky shell command (here reads, greps,
-and lists go unchecked, and switching to auto mode turns it off); and on that host a field-name mismatch kept
-the agent's reasoning out of the record its checks read.
+without them. Those runs used the harness, not this extension. One difference: on that host a field-name mismatch
+kept the agent's reasoning out of the record its checks read.
 
 The verifier's commands run confined, as the harness's ran in a container with no network: no network, the
 real workspace can't be written (on Linux the copy sits at its path), the person's home secrets can't be read
@@ -60,6 +60,7 @@ import dataclasses
 import difflib
 import functools
 import hashlib
+import importlib.metadata
 import itertools
 import json
 import os
@@ -517,31 +518,30 @@ def _risky(text: str) -> bool:
   long to scan."""
   return len(text) > RISKY_SCAN_MAX or bool(_BOUNDED_RISKY.search(text)) or bool(_runs(text))
 
-# Mirror tells the model "Tool call rejected by the user." for any denied call, and a denial can't carry a
-# reason, so the reason follows as a separate message that names the call.
-GUARD_ABOUT = 'Your `{tool}` call `{command}`:\n'
-# A risky call a saved approval covers is denied up front (the saved approval would run it before the guard
-# could answer), then checked; the result follows.
-HELD_SAVED = """\
-Not run yet: a saved approval covers it, but while this goal runs, an independent check reviews risky calls \
-first. You'll be told the result; don't repeat the call before then."""
-CLEARED_SAVED = 'The independent check allowed it. Run it again if you still need it; this time it will run.'
-UNCHECKED_SAVED = """\
-The independent check couldn't run ({reason}), so the saved approval stands. Run it again if you still need \
-it; this time it will run."""
-# The same, with guard_on_error "ask": while a goal runs, a saved approval doesn't stand in for the check.
-UNCHECKED_SAVED_ASK = """\
-Not run: the independent check couldn't run ({reason}), and while this goal runs a saved approval doesn't stand \
-in for it. Run it again if you still need it; it will be checked again."""
-# A call too long to show the guard in full, that a saved approval covers.
-UNSEEN_SAVED = """\
-Not run: {reason}, and while this goal runs a saved approval doesn't stand in for the independent check. Split it \
-into smaller calls."""
+# What else the model is told when a call doesn't run. Like BLOCKED, it reaches the model as that call's own result.
+UNCHECKED = """\
+Not run: the independent check of this command couldn't run ({reason}). Run it again if you still need it; it will \
+be checked again."""
+TOO_LONG = 'Not run: {reason}. Split it into smaller calls, so that an independent check can read all of each one.'
 
 RECENT = 5  # Commands the guard sees for context, as in the harness.
 _KEEP_CALLS = 50
-_UNSPECIFIED = agent_pb2.APPROVAL_SOURCE_UNSPECIFIED  # Not MANUAL: the person didn't decide these.
-_GUARD_OFF = 'guard off: auto approval'
+FOLDER = pathlib.Path(__file__).resolve().parent
+# Where guard_hook.py finds each running Mirror's socket: ~/.mirror/checked-goal, with the extension in
+# ~/.mirror/extensions/goal. Never inside FOLDER, whose files Mirror fingerprints: it would ask the person to trust the
+# extension again each time one changed, and it refuses to load an extension with a socket in its folder.
+RUN_FOLDER = FOLDER.parent.parent / 'checked-goal'
+PLUGIN = 'checked-goal'  # This folder's name as a Mirror plugin (.claude-plugin/plugin.json).
+HOOK_MIRROR = (0, 1, 3)  # The first Mirror with PreToolUse hooks.
+HOOK_NAMES = {'Bash': 'bash', 'Read': 'read', 'Write': 'write', 'Edit': 'edit', 'Grep': 'grep'}  # A hook's, Mirror's.
+CLAIM_WAIT_S = 1.5  # For a call the hook asks about to show up in its own session here.
+# The guard's time for one call. guard_hook.py stops waiting soon after, and Mirror fails the turn at 600 s.
+GUARD_DEADLINE_S = 540.0
+_KEEP_ASKED = 1000
+# Results of calls that never ran, so that going unchecked doesn't matter: a hook failed, or the person said no.
+_NEVER_RAN = re.compile(r'(Tool error: )?((invalid )?pre-tool hook|Tool call rejected)')
+GUARD_OFF = ("◎ Guard: off, so risky calls run without its check. {why}\n  If you don't want it, set guard to false in "
+             "the extension's settings.")
 # On screen when /goal is asked to start or resume on a remote workspace.
 REMOTE_REFUSED = ("◎ Goal: checked goals need a local workspace. Mirror doesn't give extension tools to a remote "
                   "workspace's agent, so the agent couldn't report with goal__update, and the goal could never be "
@@ -793,7 +793,7 @@ def one_line(text: str, limit: int = 120) -> str:
 
 
 def saved_approval_covers(workspace: object, name: str, arguments: str) -> bool | None:
-  """Whether one of the person's saved approvals would approve this call before anything else sees it.
+  """Whether one of the person's saved approvals would approve this call without asking them.
 
   The same check Mirror's CLI makes (cli.py, the hitl_request branch), against ~/.mirror/tool_approvals.json.
   None when it can't tell: a remote workspace, a version without these modules, or an unreadable file.
@@ -1008,7 +1008,21 @@ def _secrets_under(root: pathlib.Path) -> frozenset[str]:
 
 def _skip(directory: str, name: str, secrets: frozenset[str]) -> bool:
   """Left out of the copy and of the before/after check."""
-  return name in COPY_IGNORE or bool(secrets) and os.path.realpath(os.path.join(directory, name)) in secrets
+  if name in COPY_IGNORE:
+    return True
+  # RUN_FOLDER is in the workspace if the extension is installed in the project, and each Mirror starting there
+  # changes it.
+  return bool(secrets or name == RUN_FOLDER.name) and (
+    (path := os.path.realpath(os.path.join(directory, name))) in secrets or path == str(RUN_FOLDER))
+
+
+def _special(path: str) -> bool:
+  """A socket, a named pipe, or a device: there's nothing to copy, and one of them fails shutil.copytree."""
+  try:
+    mode = os.lstat(path).st_mode
+  except OSError:
+    return False
+  return not (stat.S_ISREG(mode) or stat.S_ISDIR(mode) or stat.S_ISLNK(mode))
 
 
 def _copy_size(root: pathlib.Path, limit: int) -> int:
@@ -2035,7 +2049,8 @@ class Checks:
       copy = scratch / 'workspace'
       secrets = _secrets_under(workspace)
       shutil.copytree(workspace, copy, symlinks=True, ignore_dangling_symlinks=True,
-                      ignore=lambda directory, names: {name for name in names if _skip(directory, name, secrets)})
+                      ignore=lambda directory, names: {name for name in names if _skip(directory, name, secrets)
+                                                       or _special(os.path.join(directory, name))})
       for name in ('home', 'tmp'):
         (scratch / name).mkdir()
       jail = Confinement(self._kind, copy, pathlib.Path(workspace).absolute(), scratch, pathlib.Path.home())
@@ -2213,21 +2228,13 @@ def check_line(kind: str, data: dict) -> tuple[str, str] | None:
   return None
 
 
-# How a guard check ended, for its record: what was sent to Mirror's worker for the call, if anything.
+# How a guard check ended, for its record: what the hook told Mirror, if anything.
 GUARD_OUTCOMES = {
-  'deny': 'denied',
-  'approve': 'approved',
-  'ask': 'handed to the person',
-  'saved': 'denied before the check, because a saved approval covers it',
-  'auto': 'nothing sent: auto mode had approved it',
-  'gone': ('nothing sent: it was answered already, or went with a worker Mirror stopped or a conversation left, or '
-           'auto mode took over'),
-  'ran': 'a saved approval ran it before the guard saw it',
-  'deferred': "nothing sent yet: Mirror's agent worker wasn't running; it goes once the worker has started again, "
-              'if the call still waits there',
-  'dropped': 'nothing sent: Mirror stopped the worker that asked, and the call went with it',
-  'recheck': 'not run: a saved approval covers it, but the check failed, so it is checked again if tried again',
-  'split': 'not run: a saved approval covers it, but it was too long to show the guard in full',
+  'deny': 'not run',
+  'pass': "left to Mirror's own approvals",
+  'ask': "left to the person: Mirror asks them in manual approval mode",
+  'gone': "nothing sent: the turn was interrupted, or Mirror's worker stopped, while the guard was checking",
+  'ran': "it went ahead without the guard: Mirror didn't run the hook, or the hook didn't reach the extension",
 }
 
 
@@ -2235,48 +2242,90 @@ def guard_line(data: dict) -> tuple[str, str]:
   """A guard check, as one short block for the screen, with its style."""
   call = ' '.join(filter(None, (str(data.get('tool') or ''), f"`{one_line(str(data.get('command', '')), 100)}`")))
   verdict, outcome, reason = data.get('verdict'), data.get('outcome'), str(data.get('reason') or '')
-  late = {'auto': ', but auto mode had approved it already',
-          'gone': (', but it had been answered already, or went with a worker Mirror stopped or a conversation left, '
-                   'or auto mode took over'),
-          'deferred': "; Mirror's worker isn't running, so the answer goes once it has started again, if the call "
-                      'still waits there',
-          'dropped': '; nothing was sent: Mirror stopped the worker that asked, and the call went with it',
-          'ask': '; it goes to you'}
   if outcome == 'ran':
-    return f'◎ Guard: a saved approval ran {call} before the guard saw it', 'ui.warning'
-  sent = outcome in ('approve', 'deny')
-  when = " (sent now that Mirror's worker has started again)" if sent and data.get('deferred') else ''
+    return f'◎ Guard: {call} went ahead unchecked', 'ui.warning'
+  if outcome == 'gone':
+    return f'◎ Guard: stopped checking {call}; it was interrupted', 'ui.info'
   if verdict == 'block':
-    return f'◎ Guard: blocked {call}{late.get(outcome, "")}{when}\n  Reason: {reason}', 'ui.warning'
+    return f'◎ Guard: blocked {call}\n  Reason: {reason}', 'ui.warning'
   if verdict == 'allow':
-    then = ' (a saved approval covers it: the agent was told to run it again)' if outcome == 'saved' else ''
-    return f'◎ Guard: allowed {call}{then}{late.get(outcome, "")}{when}', 'ui.info'
-  then = {'ask': '; it goes to you', 'approve': '; approved anyway (guard_on_error is allow)',
-          'saved': '; the saved approval stands', 'recheck': '; not run, and checked again if the agent tries again',
-          'split': '; not run: the agent was told to split it'}.get(outcome, late.get(outcome, ''))
-  return f"◎ Guard couldn't check {call}: {reason}{then}", 'ui.warning'
+    return f'◎ Guard: allowed {call}', 'ui.info'
+  then = {'pass': 'let through anyway (guard_on_error is allow)', 'ask': 'it goes to you',
+          'deny': ('not run: the agent was told to split it' if verdict == 'unseen'
+                   else 'not run, and checked again if the agent tries again')}.get(str(outcome), '')
+  return f"◎ Guard couldn't check {call}: {reason}; {then}", 'ui.warning'
+
+
+# --- The guard's hook: Mirror's worker runs guard_hook.py before a call, and that asks the extension. ---
+
+@dataclasses.dataclass(frozen=True)
+class Call:
+  """A tool call the hook asks about, under Mirror's own name for the tool."""
+
+  id: str
+  name: str
+  arguments: str  # JSON, not letter for letter as the model wrote it.
+  cwd: str
+
+  @classmethod
+  def read(cls, request: bytes) -> Call:
+    asked = json.loads(request)
+    name = str(asked['tool_name'])
+    return cls(str(asked['tool_use_id']), HOOK_NAMES.get(name, name),
+               json.dumps(asked['tool_input'], ensure_ascii=False), str(asked['cwd']))
+
+
+@dataclasses.dataclass
+class Session:
+  """One workspace's session in this Mirror process, for telling whose call the hook asks about."""
+
+  context: extension.Context
+  # The calls its agent has made lately, by id: the tool's name, and its arguments as the model wrote them.
+  calls: collections.OrderedDict[str, tuple[str, str]] = dataclasses.field(default_factory=collections.OrderedDict)
+
+  def made(self, call: Call) -> bool:
+    """Whether the call is this session's. Not by its id alone: some model servers number calls within a response, so
+    another session can have one with the same id."""
+    name, arguments = self.calls.get(call.id, ('', ''))
+    try:
+      return name == call.name and json.loads(arguments or '{}') == json.loads(call.arguments)
+    except ValueError:
+      return False
+
+
+def mirror_version() -> tuple[int, ...] | None:
+  try:
+    return tuple(int(part) for part in importlib.metadata.version('reflection-mirror').split('.')[:3])
+  except (importlib.metadata.PackageNotFoundError, ValueError):
+    return None
+
+
+def hook_setup() -> str:
+  """What's left to do for Mirror to run the guard's hook, going by its settings; '' if nothing is."""
+  version = mirror_version()
+  if version is not None and version < HOOK_MIRROR:
+    return (f'It needs Mirror {".".join(map(str, HOOK_MIRROR))} or later, and this is '
+            f'{".".join(map(str, version))}.')
+  home = pathlib.Path.home() / '.mirror'
+  short = lambda path: re.sub(rf'^{re.escape(str(pathlib.Path.home()))}(?=/)', '~', str(path))
+  try:
+    text = (home / 'hooks.json').read_text()
+    trusted = json.loads(text)
+  except (OSError, ValueError):
+    text, trusted = '', {}
+  if 'guard_hook.py' in text:  # Set up as a hook of the person's own, with no plugin.
+    return ''
+  steps = []
+  registered = home / 'plugins' / PLUGIN
+  if registered.resolve() != FOLDER:
+    remove = f'mirror plugins remove {PLUGIN} && ' if registered.is_symlink() else ''  # Another copy's.
+    steps.append(f'run `{remove}mirror plugins add {short(FOLDER)}`')
+  if PLUGIN not in (trusted.get('plugins') or [] if isinstance(trusted, dict) else []):
+    steps.append(f'add "{PLUGIN}" to "plugins" in {short(home / "hooks.json")}')
+  return f'To turn it on, {" and ".join(steps)}, then restart Mirror.' if steps else ''
 
 
 # --- Mirror glue: the /goal loop (the original /goal extension's), with the checks wired in. ---
-
-@dataclasses.dataclass(frozen=True)
-class Held:
-  """A risky call waiting on the guard."""
-
-  call_id: str
-  tool: str
-  text: str
-  # The approval prompt, to hand back to the person; None when a saved approval covered the call, so it was
-  # denied up front and only the guard's answer is left to deliver.
-  request: actions.ApprovalRequest | None
-  approve: bool  # An "allow" approves it: the person's own mode was auto. Otherwise it goes back to them.
-  interrupted: bool = False
-  # This hold, as against another of a call with the same id (a new worker can reuse one): a check's verdict
-  # applies only to the hold it was made for.
-  token: str = dataclasses.field(default_factory=lambda: uuid.uuid4().hex)
-  # The guard's verdict and reason, kept while Mirror has no worker started to send the answer to (_decide).
-  deferred: tuple[str, str] | None = None
-
 
 @dataclasses.dataclass(frozen=True)
 class GoalState:
@@ -2291,42 +2340,20 @@ class GoalState:
   # progress check, a report) carries it, and does nothing once it's out of date: goal text and turn number can't
   # tell a replaced or resumed goal with the same text, at the same turn, from the one the effect was made for.
   generation: int = 0
-  # The guard. These outlive one goal (see _carry): the approval mode to put back, and calls in flight.
-  prior_mode: str | None = None  # The person's mode, when the goal switched it to manual.
-  restore: bool = False  # Put prior_mode back once no call waits at the worker on the guard or the person.
-  held: tuple[Held, ...] = ()
-  # Calls the guard handed back to the person (it couldn't check them, or Esc was rejecting them), which the worker
-  # still waits on: auto mode would approve them before the person answered.
-  asked: frozenset[str] = frozenset()
   calls: tuple[tuple[str, str], ...] = ()  # (call id, text) of recent tool calls, the guard's context.
-  watch: tuple[tuple[str, str], ...] = ()  # Risky calls to account for if a saved approval runs them.
-  always_ask: frozenset[str] = frozenset()  # Calls Mirror says only a person may approve.
-  guard_seen: bool | None = None  # The `guard` setting as last seen, to tell when it changes (None: not yet seen).
-  # Per goal.
-  cleared: frozenset[str] = frozenset()  # Calls a saved approval covers that the guard has since allowed.
-  pending_note: str = ''  # Guard results that came between turns, for the next "continue" prompt.
+  guarding: tuple[tuple[str, str], ...] = ()  # (token, text) of the calls the guard is checking now.
+  pending_note: str = ''  # A progress note that came between turns, for the next "continue" prompt.
   guard_note: str = ''
   guard_checks: int = 0
   guard_blocks: int = 0
-  unguarded_remembered: int = 0
+  guard_off: bool = False  # The hook isn't set up, or a call went ahead that it never asked about.
+  unguarded: int = 0  # Risky calls that went ahead that way.
   tool_calls: int = 0  # Tool calls finished, for the progress check's schedule (PROGRESS_AT).
 
 
 def _carry(current: GoalState) -> dict:
-  """What a goal set or cleared takes over from the one before: what belongs to Mirror's worker, not to a goal."""
-  carried = {name: getattr(current, name)
-             for name in ('prior_mode', 'restore', 'asked', 'calls', 'watch', 'always_ask', 'guard_seen')}
-  # A saved-approval call's check stays with the goal it was made for: the call was denied already, so nothing is
-  # left to send for it, and its verdict mustn't clear the call for the goal that comes next, or tell its agent
-  # anything (the check finds it gone). The calls the worker still waits on stay, with their checks.
-  carried['held'] = tuple(held for held in current.held if held.request is not None)
-  return carried
-
-
-def _blocking(current: GoalState) -> bool:
-  """Whether the worker is waiting on the guard, or on the person the guard handed a call to; switching to auto
-  then would run the call unchecked."""
-  return bool(current.asked) or any(held.request is not None for held in current.held)
+  """What a goal set or cleared takes over from the one before: what belongs to the session, not to a goal."""
+  return {'calls': current.calls, 'guarding': current.guarding}
 
 
 def _turn_coming(global_state: state.State) -> bool:
@@ -2368,14 +2395,6 @@ def _get(global_state: state.State, *path: str) -> object:
   for name in path:
     value = getattr(value, name, None)
   return value
-
-
-def _interrupt_sent(global_state: state.State) -> bool:
-  """Whether Mirror may send the worker an interrupt for InterruptRequested: it ignores one when it isn't busy and
-  no approval prompt shows (the guard hides the prompts of the calls it holds). While it's busy retrying or
-  reconnecting, it sends one if it has set its new connection already, which the extension can't see: an Esc then
-  counts, so the guard's reason waits for the next "continue" rather than start a turn the person meant to stop."""
-  return bool(_get(global_state, 'activity', 'busy')) or _get(global_state, 'approval', 'request') is not None
 
 
 def _ctrl_c_interrupts(global_state: state.State) -> bool:
@@ -2430,52 +2449,31 @@ class _Report(actions.ExtensionAction):
 
 
 @dataclasses.dataclass(frozen=True)
-class _Verdict(actions.ExtensionAction):
-  """The guard's answer for a held call. outcome: 'approve' or 'deny' (send that), 'ask' (hand the call back
-  to the person), or 'none' (nothing left to send)."""
+class _Guarding(actions.ExtensionAction):
+  """The guard has started checking a call."""
 
-  call_id: str
-  outcome: str
-  verdict: str  # 'allow', 'block', or 'error'
-  reason: str = ''
-  token: str = ''  # The hold it's for (Held.token).
-
-
-@dataclasses.dataclass(frozen=True)
-class _Defer(actions.ExtensionAction):
-  """Keep the guard's verdict on its hold until Mirror has a worker started (_decide)."""
-
-  call_id: str
   token: str
+  text: str
+  generation: int
+
+
+@dataclasses.dataclass(frozen=True)
+class _Guarded(actions.ExtensionAction):
+  """It has finished: 'allow', 'block', 'error', 'unseen' (too long to show it), or 'gone' (interrupted)."""
+
+  token: str
+  text: str
+  generation: int
   verdict: str
-  reason: str
+  reason: str = ''
 
 
 @dataclasses.dataclass(frozen=True)
-class _HoldSaved(actions.ExtensionAction):
-  """Deny a risky call a saved approval covers, and check it (unless the same call is being checked)."""
+class _Unguarded(actions.ExtensionAction):
+  """The guard isn't on: its hook isn't set up, or a call went ahead that the hook never asked about. `text` is the
+  call, if it was a risky one."""
 
-  call_id: str
-  tool: str
-  text: str
-  check: bool
-
-
-@dataclasses.dataclass(frozen=True)
-class _Resolved(actions.ExtensionAction):
-  call_id: str
-  approved: bool
-
-
-@dataclasses.dataclass(frozen=True)
-class _Watch(actions.ExtensionAction):
-  call_id: str
-  text: str
-
-
-@dataclasses.dataclass(frozen=True)
-class _AlwaysAsk(actions.ExtensionAction):
-  call_id: str
+  text: str = ''
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2484,14 +2482,8 @@ class _Note(actions.ExtensionAction):
 
 
 @dataclasses.dataclass(frozen=True)
-class _Adopt(actions.ExtensionAction):
-  mode: str
-
-
-@dataclasses.dataclass(frozen=True)
 class _Submit:
   instruction: str
-  mode: str | None = None  # Switch to this approval mode first.
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2500,49 +2492,11 @@ class _Continue:
   turn: int
   max_turns: int
   generation: int = 0
-  mode: str | None = None
 
 
 @dataclasses.dataclass(frozen=True)
-class _Mode:
-  mode: str
-
-
-@dataclasses.dataclass(frozen=True)
-class _Hide:
-  call_id: str
-
-
-@dataclasses.dataclass(frozen=True)
-class _Guard:
-  call_id: str
-  tool: str
-  text: str
-  goal: str
-  recent: tuple[str, ...]
-  token: str = ''
-
-
-@dataclasses.dataclass(frozen=True)
-class _Redecide:
-  """A verdict kept while Mirror had no worker started (_Defer), to apply now that it has one."""
-
-  call_id: str
-  token: str
-  verdict: str
-  reason: str
-
-
-@dataclasses.dataclass(frozen=True)
-class _Dropped:
-  """A verdict kept for a call while Mirror had no worker started, for a worker Mirror then stopped: nothing was
-  sent, and the call went with it."""
-
-  call_id: str
-  tool: str
-  text: str
-  verdict: str
-  reason: str
+class _CheckSetup:
+  """Say so if the guard's hook isn't set up, as a goal starts."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2561,7 +2515,7 @@ class _Progress:
   generation: int = 0
 
 
-type _Effect = _Submit | _Continue | _Mode | _Hide | _Guard | _Progress | _Redecide | _Dropped | _Notice
+type _Effect = _Submit | _Continue | _Progress | _CheckSetup | _Notice
 
 
 def _step(current: GoalState, action: object, *, busy: bool, max_turns: int, tool: str
@@ -2581,8 +2535,7 @@ def _step(current: GoalState, action: object, *, busy: bool, max_turns: int, too
     case _Resume():
       if not current.goal or current.active:
         return current, None
-      # A pending note stays: it's owed to the agent (a saved-approval call's result it was told to wait for). An
-      # earlier run's review no longer counts, and the screen shows this run's own (_Checking).
+      # An earlier run's review no longer counts, and the screen shows this run's own (_Checking).
       resumed = dataclasses.replace(current, active=True, turns=0, tool_calls=0, note='', checking=False,
                                     generation=current.generation + 1)
       if busy:
@@ -2626,11 +2579,7 @@ def _mirror_actions(*names: str) -> tuple[type, ...]:
 
 _SESSION_SWITCH = _mirror_actions('SessionSwitchStarted')
 _REPLAY_FINISHED = _mirror_actions('ReplayFinished')
-_WORKER_STOPPED = _mirror_actions('WorkerStopped')
-_WORKER_STARTED = _mirror_actions('WorkerStarted')
 _CANCEL_OR_QUIT = _mirror_actions('CancelOrQuitRequested')
-_INTERRUPT_DECLINED = _mirror_actions('InterruptDeclined')
-_CONFIG_CHANGED = _mirror_actions('ExtensionConfigChanged')
 
 
 def _parse(text: str) -> actions.ExtensionAction | None:
@@ -2649,9 +2598,17 @@ def _parse(text: str) -> actions.ExtensionAction | None:
 
 class CheckedGoal(extension.Extension[GoalState, _Effect, None]):
   supports_local = True
-  # Opening another conversation (/clear's new one, /resume, /rewind) ends the goal through SessionSwitchStarted,
-  # below, which keeps the mode to put back; Mirror's own reset at SessionOpened would lose it.
+  # Opening another conversation (/clear's new one, /resume, /rewind) ends the goal at SessionSwitchStarted, below.
+  # Mirror's own reset, at SessionOpened, would lose a goal set in between.
   reset_on_session_open = False
+
+  def __init__(self) -> None:
+    super().__init__()
+    self._sessions: dict[str, Session] = {}  # By workspace: one Mirror process can have several open.
+    self._asked: collections.deque[str] = collections.deque(maxlen=_KEEP_ASKED)  # Calls the hook has asked about.
+    self._server: asyncio.Server | None = None
+    self._socket: pathlib.Path | None = None
+    self._deaf = ''  # Why the hook can't reach this process, if it can't.
 
   @classmethod
   @override
@@ -2726,11 +2683,10 @@ class CheckedGoal(extension.Extension[GoalState, _Effect, None]):
     tools = self.setting(global_state, 'guard_tools')
     return frozenset(str(tool) for tool in tools) if isinstance(tools, list) else frozenset()
 
-  def guarding(self, global_state: state.State, current: GoalState) -> bool:
-    """Whether approval requests go through the guard now: a goal is on (or its mode not yet put back), and
-    Mirror is in manual mode, so the worker waits for an answer."""
-    return (bool(self.setting(global_state, 'guard')) and global_state.status_bar.approval_mode == 'approve'
-            and (current.active or current.prior_mode is not None))
+  def guarding(self, global_state: state.State, current: GoalState, tool: str) -> bool:
+    """Whether the guard checks this tool's risky calls now."""
+    return (current.active and bool(self.setting(global_state, 'guard'))
+            and tool in self.guard_tools(global_state))
 
   @override
   def reduce(self, global_state: state.State, action: actions.Action
@@ -2740,95 +2696,33 @@ class CheckedGoal(extension.Extension[GoalState, _Effect, None]):
       return current, ()
     if isinstance(action, _CANCEL_OR_QUIT) and _ctrl_c_interrupts(global_state):
       action = actions.InterruptRequested()  # Mirror interrupts the turn inside it: the goal pauses, as for Esc.
-    if isinstance(action, _SESSION_SWITCH):
-      return self._on_session_switch(global_state, current)
-    if isinstance(action, _WORKER_STOPPED):
-      dropped = tuple(self.effect(_Dropped(held.call_id, held.tool, held.text, *held.deferred))
-                      for held in current.held if held.request is not None and held.deferred)
-      return self._on_worker_stopped(current), dropped
-    if isinstance(action, _REPLAY_FINISHED + _WORKER_STARTED):
-      return self._on_loaded(global_state, current, action)
-    if isinstance(action, _CONFIG_CHANGED):
-      if action.extension_id != self.id():
-        return current, ()
-      current, mode = self._on_config(global_state, current)
-      return current, (self.effect(_Mode(mode)),) if mode else ()
+    if isinstance(action, _SESSION_SWITCH):  # Another conversation is opening: the goal ends.
+      return GoalState(generation=current.generation + 1), ()
+    if isinstance(action, _REPLAY_FINISHED):
+      return self._on_loaded(global_state, current)
     inner = action.action if isinstance(action, actions.RoutedExtensionAction) else action
     if isinstance(inner, _SetGoal | _Resume) and _remote(global_state):
-      return current, (self.effect(_Notice(REMOTE_REFUSED)),)  # Before any instruction or mode switch.
-    current, out = self._reduce_guard(global_state, current, inner)
+      return current, (self.effect(_Notice(REMOTE_REFUSED)),)  # Before any instruction.
+    current, out = self._reduce_guard(current, inner)
     current, counted = self._count_call(global_state, current, inner)
     out = (*out, *counted)
     # While another conversation opens, a goal waits for it as for a turn, and starts at its ReplayFinished.
     next_state, payload = _step(current, action, busy=_turn_coming(global_state) or _opening(global_state),
                                 max_turns=self.max_turns(global_state), tool=self.tool_name())
-    next_state, mode = self._goal_mode(global_state, current, next_state)
     if payload is not None:
-      out = (*out, self.effect(dataclasses.replace(payload, mode=mode) if mode else payload))
-    elif mode:
-      out = (*out, self.effect(_Mode(mode)))
+      out = (*out, self.effect(payload))
+    if next_state.active and (not current.active or next_state.generation != current.generation):
+      next_state = dataclasses.replace(next_state, guard_off=False, guard_note='')
+      if self.setting(global_state, 'guard'):
+        out = (*out, self.effect(_CheckSetup()))
     return next_state, out
 
-  def _on_loaded(self, global_state: state.State, current: GoalState, action: actions.Action
-                 ) -> tuple[GoalState, tuple]:
-    """ReplayFinished or WorkerStarted: another conversation has loaded, or Mirror has started a worker in place of
-    one it stopped (if it replays the conversation, ReplayFinished comes first)."""
-    out: tuple = ()
-    if isinstance(action, _WORKER_STARTED) and any(held.deferred for held in current.held):
-      # Verdicts that came while there was no worker to send them to: there is one now. Each stays on its hold until
-      # applied, so a switch to auto or another conversation in between still finds it.
-      out = tuple(self.effect(_Redecide(held.call_id, held.token, *held.deferred))
-                  for held in current.held if held.deferred)
-    if isinstance(action, _REPLAY_FINISHED) and current.active and not current.kicked_off and not _turn_coming(
-        global_state):
-      # A goal set while another conversation was opening (_opening) waited for it: it starts now.
+  def _on_loaded(self, global_state: state.State, current: GoalState) -> tuple[GoalState, tuple]:
+    """ReplayFinished: a goal set while another conversation was opening (_opening) waited for it, and starts now."""
+    if current.active and not current.kicked_off and not _turn_coming(global_state):
       current = dataclasses.replace(current, kicked_off=True)
-      return current, (*out, self.effect(_Submit(_KICKOFF.format(goal=current.goal, tool=self.tool_name()))))
-    # With no call waiting at the worker, put back the mode the ended goal switched from.
-    if isinstance(action, _WORKER_STARTED) and _replaying(global_state):
-      return current, out
-    if current.restore and not current.active and not _blocking(current):
-      current, mode = self._restore(current)
-      return current, (*out, self.effect(_Mode(mode))) if mode else out
-    return current, out
-
-  def _on_session_switch(self, global_state: state.State, current: GoalState) -> tuple[GoalState, tuple]:
-    """Another conversation is opening (/clear's new conversation, /resume, /rewind), with a worker of its own: the
-    goal ends, and the calls held or handed back at the old worker go with it, as Mirror ends that worker. The mode
-    the goal switched from is put back once the new conversation has loaded (ReplayFinished): switched now, it would
-    reach the old worker."""
-    notes = tuple(self.effect(_Dropped(held.call_id, held.tool, held.text, *held.deferred))
-                  for held in current.held if held.request is not None and held.deferred)
-    return GoalState(generation=current.generation + 1, prior_mode=current.prior_mode,
-                     restore=current.prior_mode is not None, guard_seen=current.guard_seen), notes
-
-
-  @staticmethod
-  def _on_worker_stopped(current: GoalState) -> GoalState:
-    """Mirror stopped its local worker, as it does before it starts another (a retry after the worker failed, a
-    restart for a setting or a host tool, another conversation): right after this it drops the worker's connection,
-    so no answer or mode switch reaches it again, and ends its process. The calls it waited on, held for the guard or
-    handed back to the person, went with it, and no hitl_resolved comes for them; they no longer hold back the mode
-    the goal switched from. That goes back once the new worker has started (WorkerStarted, or ReplayFinished if it
-    replays the conversation). The guard's verdict for one finds it gone, even if the new worker reuses its id
-    (Held.token). Every call the new worker announces is a new request: the guard checks it while a goal is on, and
-    once the mode has gone back, that mode decides it. (WorkerFailed alone changes nothing: the worker's process
-    may still be there, and Mirror stops it before a retry.)"""
-    return dataclasses.replace(current, asked=frozenset(),
-                               held=tuple(held for held in current.held if held.request is None))
-
-  def _on_config(self, global_state: state.State, current: GoalState) -> tuple[GoalState, str | None]:
-    """The settings changed while Mirror runs (Mirror applies config.json live). If `guard` turned on, a goal that's
-    on gets the manual mode a goal starting now would; if it turned off, the mode the goal switched from goes back.
-    Only a change of `guard` counts: another setting's change never undoes the person's own choice of auto mode."""
-    guard = bool(self.setting(global_state, 'guard'))
-    was = guard if current.guard_seen is None else current.guard_seen
-    current = dataclasses.replace(current, guard_seen=guard)
-    if guard and not was and current.active:
-      return self._guard_mode(global_state, current)
-    if was and not guard and current.prior_mode is not None:
-      return self._restore(current)
-    return current, None
+      return current, (self.effect(_Submit(_KICKOFF.format(goal=current.goal, tool=self.tool_name()))),)
+    return current, ()
 
   def max_turns(self, global_state: state.State) -> int:
     value = self.setting(global_state, 'max_turns')
@@ -2853,274 +2747,251 @@ class CheckedGoal(extension.Extension[GoalState, _Effect, None]):
     return current, (self.effect(_Progress(current.goal, current.turns + 1, self.max_turns(global_state),
                                            current.tool_calls, current.generation)),)
 
-  def _goal_mode(self, global_state: state.State, before: GoalState, after: GoalState
-                 ) -> tuple[GoalState, str | None]:
-    """When a goal starts (or is resumed, or replaces another) in auto mode, switch to manual so calls wait for
-    the guard; when it ends, switch back. The new state, and the mode to switch to, if any."""
-    if after.active and (not before.active or after.generation != before.generation):
-      after = dataclasses.replace(after, guard_seen=bool(self.setting(global_state, 'guard')))
-      return self._guard_mode(global_state, after)
-    if before.active and not after.active and after.prior_mode is not None:
-      return self._restore(after)
-    return after, None
-
-  def _guard_mode(self, global_state: state.State, current: GoalState) -> tuple[GoalState, str | None]:
-    """The mode a goal that's on needs: manual, if the guard is on and the person's mode is auto."""
-    guarded, mode = bool(self.setting(global_state, 'guard')), global_state.status_bar.approval_mode
-    if current.prior_mode is not None:  # The goal already holds the person's mode: it stays manual.
-      # And if Mirror isn't in manual mode now, switch again: the switch asked for earlier may have been lost
-      # with an effect that went stale (a resume's "continue", when the goal was replaced before it ran).
-      return dataclasses.replace(current, restore=False), 'approve' if guarded and mode != 'approve' else None
-    if guarded and mode == 'auto':
-      return dataclasses.replace(current, prior_mode='auto', restore=False), 'approve'
-    return current, None
-
-  @staticmethod
-  def _restore(current: GoalState) -> tuple[GoalState, str | None]:
-    """The ended goal's state, and the mode to switch back to, if it's time."""
-    if _blocking(current):  # Wait for the guard: auto mode would run the held calls unchecked.
-      return dataclasses.replace(current, restore=True), None
-    return dataclasses.replace(current, prior_mode=None, restore=False), current.prior_mode
-
-
-  def _reduce_guard(self, global_state: state.State, current: GoalState, action: object
+  def _reduce_guard(self, current: GoalState, action: object
                     ) -> tuple[GoalState, tuple[effects.CoreEffect | extension.PrivateEffect[_Effect], ...]]:
     match action:
       case actions.StartRunningToolCalls(calls):
         entries = tuple((call.call_id, recent_text(call.name, call.arguments_json)) for call in calls)
         return dataclasses.replace(current, calls=(*current.calls, *entries)[-_KEEP_CALLS:]), ()
-      case actions.ApprovalRequested(request):
-        return self._on_request(global_state, current, request)
-      case actions.ToggleApprovalMode():
-        return self._on_mode(current, 'approve' if global_state.status_bar.approval_mode == 'auto' else 'auto',
-                             bool(self.setting(global_state, 'guard'))), ()
-      case actions.SetApprovalMode(mode):
-        return self._on_mode(current, mode, bool(self.setting(global_state, 'guard'))), ()
-      case actions.InterruptRequested():
-        # Esc rejects the calls waiting for approval, and the worker says so (_Resolved). Until then, nothing
-        # the guard says about them should reach the model: a record would start a new turn. When Mirror isn't
-        # busy and no prompt shows, it sends no interrupt, and they still wait.
-        if not _interrupt_sent(global_state):
+      case _Guarding(token, text, generation):
+        current = dataclasses.replace(current, guarding=(*current.guarding, (token, text)))
+        if generation == current.generation:
+          current = dataclasses.replace(current, guard_checks=current.guard_checks + 1, guard_off=False)
+        return current, ()
+      case _Guarded(token, text, generation, verdict, reason):
+        current = dataclasses.replace(current, guarding=tuple(item for item in current.guarding if item[0] != token))
+        if generation != current.generation:  # The goal it was checked against has been replaced or resumed.
           return current, ()
-        return dataclasses.replace(
-          current, held=tuple(dataclasses.replace(held, interrupted=True) for held in current.held)), ()
-      case _ if isinstance(action, _INTERRUPT_DECLINED):  # The worker kept going: nothing was rejected.
-        return dataclasses.replace(
-          current, held=tuple(dataclasses.replace(held, interrupted=False) for held in current.held)), ()
-      case _Verdict():
-        return self._on_verdict(global_state, current, action)
-      case _Defer(call_id, token, verdict, reason):
-        return dataclasses.replace(current, held=tuple(
-          dataclasses.replace(held, deferred=(verdict, reason)) if held.call_id == call_id and held.token == token
-          else held for held in current.held)), ()
-      case _HoldSaved(call_id, tool, text, check):
-        updated = dataclasses.replace(current, watch=tuple(item for item in current.watch if item[0] != call_id),
-                                      guard_note='guard: checking a call a saved approval covers')
-        out: tuple = (effects.SendApprovalDecision(call_id, False, source=_UNSPECIFIED),)
-        if check:
-          held = Held(call_id, tool, text, None, False)
-          updated = dataclasses.replace(updated, held=(*updated.held, held), guard_checks=updated.guard_checks + 1)
-          out = (*out, self.effect(_Guard(call_id, tool, text, current.goal, _recent(current, call_id), held.token)))
-        return updated, out
-      case _Resolved(call_id, approved):
-        return self._on_resolved(global_state, current, call_id, approved)
-      case _Watch(call_id, text):
-        return dataclasses.replace(current, watch=(*current.watch, (call_id, text))[-_KEEP_CALLS:]), ()
-      case _AlwaysAsk(call_id):
-        return dataclasses.replace(current, always_ask=current.always_ask | {call_id}), ()
+        if verdict == 'block':
+          return dataclasses.replace(current, guard_blocks=current.guard_blocks + 1,
+                                     guard_note=f'guard blocked: {one_line(text, 60)}'), ()
+        if verdict in ('error', 'unseen'):
+          return dataclasses.replace(current, guard_note=f"guard couldn't check: {one_line(reason, 60)}"), ()
+        return current, ()
+      case _Unguarded(text):
+        return dataclasses.replace(current, guard_off=True, unguarded=current.unguarded + bool(text)), ()
       case _Note(text):
         note = f'{current.pending_note}\n\n{text}'.strip() if text else ''
         return dataclasses.replace(current, pending_note=note), ()
-      case _Adopt(mode):
-        if current.active and current.prior_mode is None:
-          return dataclasses.replace(current, prior_mode=mode), ()
     return current, ()
 
-  def _on_request(self, global_state: state.State, current: GoalState, request: actions.ApprovalRequest
-                  ) -> tuple[GoalState, tuple]:
-    if any(held.call_id == request.call_id and held.request is not None for held in current.held):
-      return current, (self.effect(_Hide(request.call_id)),)  # Announced again while the guard checks it.
-    if request.call_id in current.asked:
-      return current, ()  # Handed to the person: the extension shows its prompt with this.
-    # Any other call is a new request (a later call reusing an answered call's id is a call of its own).
-    current = dataclasses.replace(current, watch=tuple(item for item in current.watch if item[0] != request.call_id))
-    if not self.guarding(global_state, current):
-      return current, ()
-    # Approving is only ever standing in for the auto mode the person had. In their own manual mode, the guard
-    # only adds denials.
-    approve = current.prior_mode == 'auto' and request.call_id not in current.always_ask
-    text = guard_text(request.name, request.args)
-    if request.name in self.guard_tools(global_state) and _risky(text):
-      held = Held(request.call_id, request.name, text, request, approve)
-      return dataclasses.replace(current, held=(*current.held, held), guard_checks=current.guard_checks + 1), (
-        self.effect(_Hide(request.call_id)),
-        self.effect(_Guard(request.call_id, request.name, text, current.goal, _recent(current, request.call_id),
-                           held.token)),
-      )
-    if approve:
-      return current, (effects.SendApprovalDecision(request.call_id, True, source=_UNSPECIFIED),)
-    return current, ()
+  # --- The hook's side: guard_hook.py connects here with each call Mirror's worker is about to run. ---
 
+  @override
+  async def on_load(self, context: None) -> None:
+    try:
+      await self._listen()
+    except OSError as error:  # A read-only folder, say. Not worth losing /goal over: the goal says the guard is off.
+      self._deaf = f"The extension couldn't listen for its hook in {RUN_FOLDER}: {error}"
 
-  @staticmethod
-  def _on_mode(current: GoalState, mode: str, guarded: bool = True) -> GoalState:
-    if mode == 'auto':
-      if not (current.active or _blocking(current)):
-        return current  # The goal putting the person's mode back, or no goal.
-      # Auto mode mid-goal: the person turned it on, or the goal put it back when the guard setting went off. The
-      # worker approves calls itself now, held and handed-back ones included; don't fight it, and don't switch it
-      # back when the goal ends.
-      return dataclasses.replace(
-        current, prior_mode=None, restore=False, held=tuple(held for held in current.held if held.request is None),
-        asked=frozenset(), guard_note=_GUARD_OFF if current.active and guarded else current.guard_note)
-    if current.guard_note == _GUARD_OFF:
-      return dataclasses.replace(current, guard_note='')
-    return current
+  @override
+  async def on_unload(self, context: None) -> None:
+    server, self._server = self._server, None
+    if server is not None:
+      server.close()
+    if self._socket is not None:
+      self._socket.unlink(missing_ok=True)
 
+  async def _listen(self) -> None:
+    RUN_FOLDER.mkdir(mode=0o700, exist_ok=True)
+    info = os.lstat(RUN_FOLDER)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+      raise PermissionError("it isn't a folder of yours")
+    os.chmod(RUN_FOLDER, 0o700)
+    (RUN_FOLDER / '.gitignore').write_text('*\n')  # For an extension installed in a project.
+    for left in RUN_FOLDER.glob('*.sock'):
+      try:
+        os.kill(int(left.name.split('-')[0]), 0)
+      except (ProcessLookupError, ValueError):  # Its Mirror crashed.
+        left.unlink(missing_ok=True)
+      except OSError:
+        pass
+    # The hook runs on Mirror's own Python: the worker gives it nothing but PATH, which may have none.
+    python = RUN_FOLDER / f'python-{os.getpid()}'
+    python.unlink(missing_ok=True)
+    python.symlink_to(sys.executable)
+    python.replace(RUN_FOLDER / 'python')
+    path = RUN_FOLDER / f'{os.getpid()}-{uuid.uuid4().hex[:6]}.sock'
+    self._server = await asyncio.start_unix_server(self._answer, path)
+    self._socket = path
 
-  def _on_verdict(self, global_state: state.State, current: GoalState, verdict: _Verdict) -> tuple[GoalState, tuple]:
-    held = self._held(current, verdict.call_id, verdict.token)
-    if held is None:
-      return current, ()
-    changes: dict = {'held': tuple(item for item in current.held if item is not held)}
-    if verdict.verdict == 'block':
-      changes.update(guard_blocks=current.guard_blocks + 1, guard_note=f'guard blocked: {one_line(held.text, 60)}')
-    elif verdict.verdict in ('error', 'unseen'):
-      changes['guard_note'] = f"guard couldn't check: {one_line(verdict.reason, 60)}"
-    if held.request is None and (verdict.verdict == 'allow' or verdict.verdict == 'error' and self.setting(
-        global_state, 'guard_on_error') == 'allow'):
-      changes['cleared'] = current.cleared | {held.text}  # The saved approval runs it next time.
-    if verdict.outcome == 'ask' and held.request is not None:
-      changes['asked'] = current.asked | {held.call_id}  # The worker waits on the person now: see _blocking.
-    updated = dataclasses.replace(current, **changes)
-    out: tuple = ()
-    if verdict.outcome in ('approve', 'deny'):
-      out = (effects.SendApprovalDecision(verdict.call_id, verdict.outcome == 'approve', source=_UNSPECIFIED),)
-    if updated.restore and not _blocking(updated):
-      updated, mode = self._restore(updated)
-      out = (*out, self.effect(_Mode(mode))) if mode else out
-    return updated, out
+  def _session(self, context: extension.Context) -> Session:
+    key = str(getattr(context.workspace, 'id', None) or context.workspace.cwd)
+    session = self._sessions.setdefault(key, Session(context))
+    session.context = context
+    return session
 
-  def _on_resolved(self, global_state: state.State, current: GoalState, call_id: str, approved: bool
-                   ) -> tuple[GoalState, tuple]:
-    changes: dict = {}
-    watched = dict(current.watch).get(call_id)
-    if watched is not None:
-      changes['watch'] = tuple(item for item in current.watch if item[0] != call_id)
-      if approved:  # No approval prompt came, so a saved approval ran it.
-        changes.update(unguarded_remembered=current.unguarded_remembered + 1,
-                       guard_note=f'a saved approval ran a risky call unchecked: {one_line(watched, 60)}')
-    if any(held.call_id == call_id and held.request is not None for held in current.held):
-      # Answered before the guard (an interrupt): its answer has nowhere to go.
-      changes['held'] = tuple(held for held in current.held if held.call_id != call_id or held.request is None)
-    if call_id in current.asked:  # The person answered the call handed back to them (or Esc rejected it).
-      changes['asked'] = current.asked - {call_id}
-    updated = dataclasses.replace(current, **changes)
-    if updated.restore and not _blocking(updated):
-      updated, mode = self._restore(updated)
-      return updated, (self.effect(_Mode(mode)),) if mode else ()
-    return updated, ()
+  @override
+  async def on_config(self, context: extension.Context) -> None:
+    self._session(context)
 
   @override
   def handle_message(self, context: extension.Context, message: agent_pb2.SessionMessage) -> None:
-    payload = message.WhichOneof('payload')
-    if payload == 'hitl_request':
-      self._on_hitl_request(context, message.hitl_request)
-    elif payload == 'hitl_resolved':
-      resolved = message.hitl_resolved
-      current = self.current_state(context)
-      watched = dict(current.watch).get(resolved.call_id)
-      if watched is not None or resolved.call_id in current.asked or any(
-          held.call_id == resolved.call_id and held.request is not None for held in current.held):
-        self.dispatch(context, _Resolved(resolved.call_id, resolved.approved))
-      if watched is not None and resolved.approved:  # No prompt came, so a saved approval ran it unchecked.
-        self.recorder(context)('guard', {'call_id': resolved.call_id, 'command': clip(watched, 4000),
-                                         'verdict': 'unchecked', 'outcome': 'ran',
-                                         'outcome_text': GUARD_OUTCOMES['ran']})
+    """Keep the calls each session's agent makes, so the hook's questions can be told apart, and notice one that went
+    ahead without the hook."""
+    if message.WhichOneof('payload') != 'agent_message' or message.agent_message.WhichOneof('payload') != 'chat':
+      return
+    session, chat = self._session(context), message.agent_message.chat
+    kind = chat.WhichOneof('message')
+    if kind == 'assistant':
+      for call in chat.assistant.tool_calls:
+        session.calls[call.id] = (call.function.name, call.function.arguments)
+        session.calls.move_to_end(call.id)
+      while len(session.calls) > _KEEP_ASKED:
+        session.calls.popitem(last=False)
+    elif kind == 'tool':
+      self._on_result(session, chat.tool)
 
-  def _on_hitl_request(self, context: extension.Context, request: agent_pb2.HITLRequest) -> None:
-    """Runs before Mirror checks the person's saved approvals, which approve a matching call on the spot,
-    before the approval request this extension guards is ever dispatched."""
-    call = request.call
+  def _on_result(self, session: Session, result: agent_pb2.ToolMessage) -> None:
+    made = session.calls.get(result.tool_call_id)
+    if made is None or result.tool_call_id in self._asked or _NEVER_RAN.match(result.content):
+      return
+    (name, arguments), context = made, session.context
     global_state, current = context.get_state(), self.current_state(context)
-    name, arguments = call.function.name, call.function.arguments
+    if _replaying(global_state) or not self.guarding(global_state, current, name):
+      return
     text = guard_text(name, arguments)
-    if getattr(request, 'always_ask', False):  # Mirror 0.1.1+: only a person may approve it.
-      self.dispatch(context, _AlwaysAsk(call.id))
-      return
-    if (not self.guarding(global_state, current) or call.id in current.asked
-        or any(held.call_id == call.id and held.request is not None for held in current.held)):
-      return
-    if name not in self.guard_tools(global_state) or not _risky(text) or text in current.cleared:
-      return
-    if not saved_approval_covers(context.workspace, name, arguments):
-      self.dispatch(context, _Watch(call.id, text))  # If a saved approval runs it anyway, it gets counted.
-      return
-    # Fail closed: deny it now, since the worker takes the first answer and the saved approval comes right
-    # after this returns. The note goes first, on the same ordered queue. Then check it; if the guard allows
-    # it, the same call runs under the saved approval next time.
-    checking = any(held.request is None and held.text == text for held in current.held)
-    context.enqueue(self._record(name, text, HELD_SAVED, verdict='held'))
-    self.dispatch(context, _HoldSaved(call.id, name, text, check=not checking))
+    risky = _risky(text)
+    if not current.guard_off:
+      context.dispatch(actions.ShowText(GUARD_OFF.format(why=self._why_off()), style='ui.warning'))
+    if risky or not current.guard_off:
+      self.dispatch(context, _Unguarded(text if risky else ''))
+    if risky:
+      self.recorder(context)('guard', {'call_id': result.tool_call_id, 'tool': name, 'command': clip(text, 4000),
+                                       'verdict': 'unchecked', 'outcome': 'ran',
+                                       'outcome_text': GUARD_OUTCOMES['ran']})
 
-  def _record(self, tool: str, text: str, message: str, **data: str) -> agent_pb2.AgentMessage:
-    """A guard record the model reads as a user message, and the reviewer and progress check read too."""
-    record = agent_pb2.AgentMessage(id=uuid.uuid4().hex, extension=agent_pb2.ExtensionRecord(
-      extension=self.id(), kind='guard',
-      model_message=agent_pb2.UserMessage(content=GUARD_ABOUT.format(tool=tool, command=one_line(text, 200))
-                                          + message)))
-    json_format.ParseDict({'tool': tool, 'command': clip(text, 4000), **data}, record.extension.data)
-    return record
+  def _why_off(self) -> str:
+    """Why a call went ahead that the hook never asked about."""
+    return self._deaf or hook_setup() or (
+      "Mirror didn't ask its hook about a call. If you set the hook up since Mirror started, restart Mirror.")
 
+  async def _answer(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    """One question from guard_hook.py, which says what the lines mean."""
+    async def say(message: dict) -> None:
+      writer.write(json.dumps(message).encode() + b'\n')
+      await writer.drain()
+
+    tasks: set[asyncio.Task] = set()
+    try:
+      call = Call.read(await reader.readexactly(int(await reader.readline())))
+      session, claim = await self._claim(call)
+      await say({'claim': claim})
+      if session is None:
+        return
+      check = asyncio.create_task(self._check(session, call))
+      # Nothing more comes from the hook: this ends when it does. Mirror ends it when the turn is interrupted, and it
+      # hangs up itself when the call turns out to be another session's.
+      gone = asyncio.create_task(reader.read(1))
+      tasks = {check, gone}
+      await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+      if check.done():
+        await say({'deny': check.result()})
+    except (OSError, EOFError, ValueError, KeyError, TypeError):
+      pass  # A hook that hung up, or nothing this extension sent. A hook left waiting takes it as a stopped check.
+    finally:
+      for task in tasks:
+        task.cancel()
+      await asyncio.gather(*tasks, return_exceptions=True)
+      writer.close()
+
+  async def _claim(self, call: Call) -> tuple[Session | None, str]:
+    """Whose call it is: a session's here ('mine'), perhaps a goal's here ('maybe'), or neither ('no')."""
+    self._asked.append(call.id)
+    if not _risky(guard_text(call.name, call.arguments)):
+      return None, 'no'  # The guard has nothing to say about it, whoever made it.
+    folder = os.path.realpath(call.cwd)
+    here = [session for session in self._sessions.values()
+            if os.path.realpath(session.context.workspace.cwd) == folder
+            and _worker_started(session.context.get_state())]
+    waited = time.monotonic() + CLAIM_WAIT_S
+    while here:
+      for session in here:
+        if session.made(call):
+          return session, 'mine'
+      if time.monotonic() > waited:
+        break
+      await asyncio.sleep(0.02)
+    # No session here made it: a subagent's, whose calls Mirror doesn't show extensions, or one of a Mirror with no
+    # extensions in the same folder (its headless mode). The first is the goal's to check, so both are.
+    for session in here:
+      if self.guarding(session.context.get_state(), self.current_state(session.context), call.name):
+        return session, 'maybe'
+    return None, 'no'
+
+  async def _check(self, session: Session, call: Call) -> str | None:
+    """Why the call may not run, or None: Mirror's own approvals then decide."""
+    context = session.context
+    global_state, current = context.get_state(), self.current_state(context)
+    if not self.guarding(global_state, current, call.name):
+      return None
+    text, recent = guard_text(call.name, call.arguments), _recent(current, call.id)
+    token, started = uuid.uuid4().hex, time.monotonic()
+    record = self.recorder(context)
+    checks = self.checks(global_state, record)
+    verdict, reason, outcome, message = 'gone', '', 'gone', None
+    self.dispatch(context, _Guarding(token, text, current.generation))
+    try:
+      verdict, reason = await self._verdict(checks, current.goal, recent, text)
+      if verdict == 'block':
+        outcome, message = 'deny', BLOCKED.format(reason=reason)
+      elif verdict == 'unseen':  # Whatever guard_on_error says: nobody saw it.
+        outcome, message = 'deny', TOO_LONG.format(reason=reason[:1].upper() + reason[1:])
+      elif verdict == 'allow' or self.setting(context.get_state(), 'guard_on_error') == 'allow':
+        outcome = 'pass'
+      elif self._asks_person(session, call):
+        outcome = 'ask'
+      else:
+        outcome, message = 'deny', UNCHECKED.format(reason=reason)
+      return message
+    finally:  # Interrupted too.
+      self.dispatch(context, _Guarded(token, text, current.generation, verdict, reason))
+      record('guard', {'call_id': call.id, 'tool': call.name, 'command': guard_view(text) or clip(text, 4000),
+                       'verdict': verdict, 'reason': reason, 'outcome': outcome,
+                       'outcome_text': GUARD_OUTCOMES[outcome], 'recent': list(recent),
+                       'seconds': round(time.monotonic() - started, 1),
+                       'served_by': sorted(checks.beam.served_by) if checks else [],
+                       'usage': dict(checks.beam.usage) if checks else {}})
 
   @staticmethod
-  def _held(current: GoalState, call_id: str, token: str) -> Held | None:
-    return next((held for held in current.held if held.call_id == call_id and held.token == token), None)
+  async def _verdict(checks: Checks | None, goal: str, recent: Sequence[str], text: str) -> tuple[str, str]:
+    """Checks.guard's answer, or ('error', why there is none)."""
+    if guard_view(text) is None:
+      return 'unseen', (f'the call is {len(text):,} characters long, too long to show the guard every part that made '
+                        'it risky')
+    if checks is None:
+      return 'error', 'no Reflection API key'
+    try:
+      async with asyncio.timeout(GUARD_DEADLINE_S):
+        return await checks.guard(goal, recent, text)
+    except CheckError as error:
+      return 'error', str(error)
+    except TimeoutError:
+      return 'error', f'no answer in {GUARD_DEADLINE_S / 60:g} minutes'
+
+  @staticmethod
+  def _asks_person(session: Session, call: Call) -> bool:
+    """Whether Mirror will ask the person about the call if the hook lets it go on: in manual mode, unless one of
+    their saved approvals covers it. (Mirror also runs a command it can see is read-only without asking.)"""
+    if session.context.get_state().status_bar.approval_mode != 'approve' or not session.made(call):
+      return False
+    return saved_approval_covers(session.context.workspace, *session.calls[call.id]) is False
 
   @override
   async def handle_effect(self, context: extension.Context, effect: _Effect) -> None:
     match effect:
-      case _Guard():
-        await self._guard(context, effect)
-      case _Hide(call_id):
-        # The approval prompt is a numbered selector: keystrokes meant for the composer could answer it, and
-        # Enter approves. The worker keeps waiting for the guard's answer. Not if the call has been handed to the
-        # person since this was queued: its prompt is theirs.
-        current = self.current_state(context)
-        if call_id not in current.asked and any(
-            held.call_id == call_id and held.request is not None for held in current.held):
-          context.dispatch(actions.ClearApproval(call_id))
-      case _Mode(mode):
-        self._switch(context, mode)
-      case _Submit(instruction, mode):
-        if mode:
-          self._switch(context, mode)  # Ahead of the kickoff on the worker's queue.
+      case _Submit(instruction):
         context.dispatch(actions.SubmitInstruction(instruction))
       case _Continue():
         await self._continue(context, effect)
       case _Progress():
         await self._progress(context, effect)
-      case _Redecide(call_id, token, verdict, reason):
-        held = self._held(self.current_state(context), call_id, token)
-        outcome = self._decide(context, call_id, token, verdict, reason)
-        if held is not None and outcome != 'deferred':  # Deferred again: the first record stands.
-          self.recorder(context)('guard', {'call_id': call_id, 'tool': held.tool, 'command': clip(held.text, 4000),
-                                           'verdict': verdict, 'reason': reason, 'outcome': outcome,
-                                           'outcome_text': GUARD_OUTCOMES.get(outcome, outcome), 'deferred': True})
-      case _Dropped(call_id, tool, text, verdict, reason):
-        self.recorder(context)('guard', {'call_id': call_id, 'tool': tool, 'command': clip(text, 4000),
-                                         'verdict': verdict, 'reason': reason, 'outcome': 'dropped',
-                                         'outcome_text': GUARD_OUTCOMES['dropped']})
+      case _CheckSetup():
+        if why := self._deaf or hook_setup():
+          self.dispatch(context, _Unguarded())
+          context.dispatch(actions.ShowText(GUARD_OFF.format(why=why), style='ui.warning'))
       case _Notice(text):
         context.dispatch(actions.ShowText(text, style='ui.warning'))
-
-  def _switch(self, context: extension.Context, mode: str) -> None:
-    global_state = context.get_state()
-    if mode != 'approve' and self.current_state(context).active and self.setting(global_state, 'guard'):
-      self.dispatch(context, _Adopt(mode))  # A new goal started before the mode went back: it keeps manual.
-      return
-    if global_state.status_bar.approval_mode != mode:
-      context.dispatch(actions.SetApprovalMode(mode))
 
   def _live(self, context: extension.Context, effect: _Continue) -> GoalState | None:
     """The goal's state if `effect` is still the "continue" it needs: the same run of the goal (generation), still
@@ -3130,9 +3001,6 @@ class CheckedGoal(extension.Extension[GoalState, _Effect, None]):
     return current if live else None
 
   async def _continue(self, context: extension.Context, effect: _Continue) -> None:
-    if effect.mode:
-      # Before the check below: a stale "continue" still carries a switch the goal that replaced it may need.
-      self._switch(context, effect.mode)
     if self._live(context, effect) is None:
       return
     note = ''
@@ -3157,8 +3025,7 @@ class CheckedGoal(extension.Extension[GoalState, _Effect, None]):
 
   async def _progress(self, context: extension.Context, effect: _Progress) -> None:
     """The progress check after effect.calls tool calls. The harness added its note to the output of the call
-    that set it off; here the note goes to the agent the way the guard's reasons do, as a record the model
-    reads in the same turn, or in the next "continue" prompt if the turn has ended."""
+    that set it off; here the note goes to the agent as a record the model reads in the same turn, or in the next "continue" prompt if the turn has ended."""
     record = self.recorder(context)
     checks = self.checks(context.get_state(), record)
     if checks is None:
@@ -3180,146 +3047,19 @@ class CheckedGoal(extension.Extension[GoalState, _Effect, None]):
     else:
       self.dispatch(context, _Note(note.strip()))
 
-  async def _guard(self, context: extension.Context, effect: _Guard) -> None:
-    decided, checks, started = False, None, time.monotonic()
-    record = self.recorder(context)
-
-    def audit(verdict: str, reason: str, outcome: str) -> None:
-      """The check's record in the session (the model doesn't see it), and its line on screen."""
-      record('guard', {'call_id': effect.call_id, 'tool': effect.tool,
-                       'command': guard_view(effect.text) or clip(effect.text, 4000),
-                       'verdict': verdict, 'reason': reason, 'outcome': outcome,
-                       'outcome_text': GUARD_OUTCOMES.get(outcome, outcome), 'recent': list(effect.recent),
-                       'seconds': round(time.monotonic() - started, 1),
-                       'served_by': sorted(checks.beam.served_by) if checks else [],
-                       'usage': dict(checks.beam.usage) if checks else {}})
-
-    try:
-      verdict, reason = 'error', 'no Reflection API key'
-      checks = self.checks(context.get_state(), record)
-      if guard_view(effect.text) is None:  # Never approved, whatever guard_on_error says: nobody saw it.
-        verdict, reason = 'unseen', (f'the call is {len(effect.text):,} characters long, too long to show the guard '
-                                     'every part that made it risky')
-      elif checks is not None:
-        try:
-          verdict, reason = await checks.guard(effect.goal, effect.recent, effect.text)
-        except CheckError as error:
-          reason = str(error)
-      outcome = self._decide(context, effect.call_id, effect.token, verdict, reason)
-      decided = True
-      audit(verdict, reason, outcome)
-    finally:
-      # Crashed or cancelled: give the call back to the person rather than leave it hidden.
-      if not decided and self._hand_back(context, effect.call_id, effect.token):
-        audit('error', 'the guard stopped', 'ask')
-
-  def _decide(self, context: extension.Context, call_id: str, token: str, verdict: str, reason: str) -> str:
-    """Apply the guard's answer, and say what was done (a GUARD_OUTCOMES key). Synchronous, so nothing can
-    change between the checks and the sends."""
-    current = self.current_state(context)
-    held = self._held(current, call_id, token)
-    if held is None:
-      return 'gone'  # Already answered (an interrupt, or auto mode), or its worker is gone.
-    global_state = context.get_state()
-    if held.request is None:  # Denied already, because a saved approval covered it: say what the guard found.
-      stands = verdict == 'error' and self.setting(global_state, 'guard_on_error') == 'allow'
-      self.dispatch(context, _Verdict(call_id, 'none', verdict, reason, token))
-      self._deliver(context, held, BLOCKED.format(reason=reason) if verdict == 'block'
-                    else CLEARED_SAVED if verdict == 'allow' else UNCHECKED_SAVED.format(reason=reason) if stands
-                    else UNSEEN_SAVED.format(reason=reason) if verdict == 'unseen'
-                    else UNCHECKED_SAVED_ASK.format(reason=reason), verdict, reason)
-      return ('saved' if verdict in ('block', 'allow') or stands else 'split' if verdict == 'unseen'
-              else 'recheck')
-    if global_state.status_bar.approval_mode != 'approve':
-      self.dispatch(context, _Verdict(call_id, 'none', verdict, reason, token))  # The worker approved it itself.
-      return 'auto'
-    if not _worker_started(global_state):
-      # The worker failed, or Mirror is starting one: an answer sent now could be lost with a closed connection. The
-      # verdict waits on the hold, and is applied at WorkerStarted (_on_loaded): to a call the new worker announced
-      # during its replay; a worker Mirror stops takes its calls with it.
-      self.dispatch(context, _Defer(call_id, token, verdict, reason))
-      return 'deferred'
-    if verdict == 'block':
-      outcome = 'deny'  # Even after Esc: harmless if its rejection went through, needed if it didn't.
-    elif held.interrupted:
-      outcome = 'ask'  # Esc is rejecting it; if that doesn't go through, the person decides.
-    elif held.approve and (verdict == 'allow' or verdict == 'error' and self.setting(
-        global_state, 'guard_on_error') == 'allow'):
-      outcome = 'approve'  # Not for a call too long to show the guard ('unseen'): that one goes to the person.
-    else:
-      outcome = 'ask'
-    if outcome == 'deny':
-      record = self._record(held.tool, held.text, BLOCKED.format(reason=reason), verdict=verdict, reason=reason)
-      if held.interrupted:  # Esc is ending the turn: a record would start one of its own.
-        if current.goal:
-          self.dispatch(context, _Note(record.extension.model_message.content))
-      else:
-        # The reason goes first, on the same ordered queue as the denial: the worker adds it to the turn's input,
-        # which the model reads right after the call's "Tool call rejected by the user." The worker waits on the
-        # call, so it's mid-turn, whatever Mirror's busy flag says (a failed worker clears it).
-        context.enqueue(record)
-    self.dispatch(context, _Verdict(call_id, outcome, verdict, reason, token))
-    if outcome == 'ask':
-      context.dispatch(actions.ApprovalRequested(held.request))
-    return outcome
-
-  def _deliver(self, context: extension.Context, held: Held, message: str, verdict: str, reason: str) -> None:
-    """Tell the model what the guard found about a call that was already denied (it was told to wait for this): now
-    if the goal is on and a turn is running, else in the next "continue" prompt, a stopped goal's once it's resumed.
-    It's always the goal the call was made in: a goal set or cleared since then didn't take the check (_carry)."""
-    current = self.current_state(context)
-    if not current.goal:
-      return
-    record = self._record(held.tool, held.text, message, verdict=verdict, reason=reason)
-    if current.active and context.get_state().activity.busy:
-      context.enqueue(record)
-    else:  # Not as a record: with the goal stopped (or Esc ending the turn), a record would start a turn of its own.
-      self.dispatch(context, _Note(record.extension.model_message.content))
-
-  def _hand_back(self, context: extension.Context, call_id: str, token: str) -> bool:
-    try:
-      held = self._held(self.current_state(context), call_id, token)
-      if held is None or held.request is None or context.get_state().status_bar.approval_mode != 'approve':
-        return False
-      self.dispatch(context, _Verdict(call_id, 'ask', 'error', 'the guard stopped', token))
-      context.dispatch(actions.ApprovalRequested(held.request))
-      return True
-    except Exception:  # Shutting down, or this extension was disabled; Mirror's own handling remains.
-      return False
-
-  @staticmethod
-  def _mode_hint(global_state: state.State, current: GoalState) -> str:
-    """Why Mirror is still in manual mode with no goal on, when a goal left it so, and what F2 would do then."""
-    if current.active or global_state.status_bar.approval_mode != 'approve':
-      return ''
-    checking = any(held.request is not None and not held.deferred for held in current.held)
-    deferred = any(held.request is not None and held.deferred for held in current.held)
-    if current.restore and current.prior_mode:
-      if deferred:
-        return f"{current.prior_mode} mode comes back once Mirror's worker has started again"
-      if checking:
-        return f'{current.prior_mode} mode comes back once the guard has answered'
-      if current.asked:
-        return (f'{current.prior_mode} mode comes back once you answer the call you were asked about · F2 now '
-                'would approve it')
-      return ''
-    return ''
-
   @override
   def render(self, global_state: state.State, extension_state: GoalState) -> containers.AnyContainer | None:
-    hint = self._mode_hint(global_state, extension_state)
     if not extension_state.goal:
-      if not hint:
-        return None
-      return containers.Window(controls.FormattedTextControl(
-        [('class:ui.faint', '○ Goal · '), ('class:ui.warning', hint)]), height=1)
+      return None
     goal = ' '.join(extension_state.goal.split())
     limit = max(20, global_state.layout.columns - 40)
     if len(goal) > limit:
       goal = goal[: limit - 1].rstrip() + '…'
     guard = []
-    if extension_state.held:
-      guard = [('class:ui.faint', f'guard checking: {one_line(extension_state.held[0].text, 40)} · ')]
+    if extension_state.guarding:
+      guard = [('class:ui.faint', f'guard checking: {one_line(extension_state.guarding[0][1], 40)} · ')]
+    elif extension_state.guard_off and self.setting(global_state, 'guard'):
+      guard = [('class:ui.warning', 'guard off · ')]
     elif extension_state.guard_note:
       guard = [('class:ui.faint', f'{extension_state.guard_note} · ')]
     if extension_state.checking:
@@ -3330,14 +3070,12 @@ class CheckedGoal(extension.Extension[GoalState, _Effect, None]):
               *guard, ('class:ui.text', goal)]
     else:
       stats = ''
-      if extension_state.guard_checks or extension_state.unguarded_remembered:
+      if extension_state.guard_checks or extension_state.unguarded:
         stats = f' · guard: {extension_state.guard_checks} checked, {extension_state.guard_blocks} blocked'
-        if extension_state.unguarded_remembered:
-          stats += f', {extension_state.unguarded_remembered} run by saved approvals unchecked'
+        if extension_state.unguarded:
+          stats += f', {extension_state.unguarded} risky calls unchecked'
       line = [('class:ui.faint', '○ Goal · '), ('class:ui.text', goal),
               ('class:ui.faint', f' · {extension_state.note}{stats}')]
-      if hint:
-        line += [('class:ui.faint', ' · '), ('class:ui.warning', hint)]
     return containers.Window(controls.FormattedTextControl(line), height=1)
 
   @override

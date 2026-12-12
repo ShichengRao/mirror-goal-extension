@@ -1,0 +1,4 @@
+{
+  "name": "checked-goal",
+  "description": "Checked /goal's guard: asks the /goal extension about each bash, write, and edit call before it runs."
+}

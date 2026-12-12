@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "^(Bash|Write|Edit)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "cd \"${CLAUDE_PLUGIN_ROOT}/../../checked-goal\" && [ -x python ] && ./python -I -S \"${CLAUDE_PLUGIN_ROOT}/guard_hook.py\" 2>/dev/null || exit 0",
+            "timeout": 600
+          }
+        ]
+      }
+    ]
+  }
+}
